@@ -8,15 +8,15 @@ import requests
 from playwright.async_api import async_playwright, Error as PlaywrightError
 
 # ================= CONFIGURATION =================
-NOPECHA_API_KEY = "YOUR_NOPECHA_API_KEY"
+NOPECHA_API_KEY = "sub_1UWBjOCRwBwvt6pthkIgzSzF"
 RAFFLES_URL = "https://scrap.tf/raffles"
 
 # Delay range (in seconds) after successfully joining a raffle
-MIN_DELAY = 4.5
-MAX_DELAY = 8.5
+MIN_DELAY = 80
+MAX_DELAY = 420
 
-# Max scroll iterations to load all active raffles on the main page
-MAX_SCROLL_ATTEMPTS = 25
+# Max scroll iterations to ensure we reach the very bottom (oldest raffles)
+MAX_SCROLL_ATTEMPTS = 60
 
 EXTENSION_DIR = Path("./nopecha_extension").resolve()
 USER_DATA_DIR = Path("./scrap_browser_profile").resolve()
@@ -60,14 +60,33 @@ def setup_nopecha_extension(api_key: str, ext_dir: Path) -> Path:
 
 
 async def safe_goto(page, url: str, timeout: int = 30000):
-    """Navigates to a URL safely, ignoring interrupted navigation errors from redirects."""
-    try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-    except PlaywrightError as e:
-        if "interrupted by another navigation" in str(e):
-            await page.wait_for_load_state("domcontentloaded", timeout=timeout)
-        else:
-            raise
+    """Navigates to a URL safely, handling redirects, Cloudflare reloads, and ERR_ABORTED."""
+    for attempt in range(3):
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            return
+        except PlaywrightError as e:
+            err_msg = str(e)
+            if any(
+                msg in err_msg
+                for msg in [
+                    "interrupted by another navigation",
+                    "net::ERR_ABORTED",
+                    "frame was detached",
+                ]
+            ):
+                print(
+                    f"    [*] Navigation interrupted/reloaded (attempt {attempt + 1}/3), waiting for page to settle..."
+                )
+                await asyncio.sleep(2.5)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
+                if url.replace("https://", "") in page.url:
+                    return
+            else:
+                raise
 
 
 async def load_all_raffles(page):
@@ -85,7 +104,7 @@ async def load_all_raffles(page):
 
         if current_count == last_count:
             stagnant_rounds += 1
-            if stagnant_rounds >= 3:
+            if stagnant_rounds >= 4:
                 break
         else:
             stagnant_rounds = 0
@@ -99,7 +118,7 @@ async def load_all_raffles(page):
 
 
 async def scrape_unentered_raffles(page) -> list[str]:
-    """Extracts URLs of all active raffles that do not have the 'raffle-entered' class."""
+    """Extracts URLs of all unjoined raffles and reverses them so oldest are joined first."""
     unentered_panels = page.locator("div.panel-raffle:not(.raffle-entered)")
     count = await unentered_panels.count()
     print(f"[*] Found {count} unjoined raffles.")
@@ -114,6 +133,9 @@ async def scrape_unentered_raffles(page) -> list[str]:
             if full_url not in raffle_urls:
                 raffle_urls.append(full_url)
 
+    # Reverse the order so the bottom-most (oldest) raffles are joined first
+    raffle_urls.reverse()
+    print("[+] Reversed raffle queue: joining oldest raffles first.")
     return raffle_urls
 
 
@@ -173,7 +195,11 @@ async def join_raffle(page, url: str, index: int, total: int) -> bool:
         await asyncio.sleep(0.5)
 
         # Check if a CAPTCHA / Turnstile iframe is visible near the button
-        captcha_iframe = page.locator("iframe[src*='captcha']:visible, iframe[src*='turnstile']:visible, iframe[src*='challenges.cloudflare.com']:visible")
+        captcha_iframe = page.locator(
+            "iframe[src*='captcha']:visible, "
+            "iframe[src*='turnstile']:visible, "
+            "iframe[src*='challenges.cloudflare.com']:visible"
+        )
         if await captcha_iframe.count() > 0:
             print("    [*] CAPTCHA detected on page, waiting for NopeCHA to solve...")
             await asyncio.sleep(6.0)
@@ -207,10 +233,22 @@ async def main():
                 f"--disable-extensions-except={ext_path}",
                 f"--load-extension={ext_path}",
                 "--disable-blink-features=AutomationControlled",
+                "--disable-session-crashed-bubble",
             ],
         )
 
-        page = context.pages[0] if context.pages else await context.new_page()
+        # Let Chromium and the NopeCHA extension finish initializing tabs
+        await asyncio.sleep(1.5)
+
+        # Open a fresh page and close any leftover startup tabs to avoid detached frame errors
+        page = await context.new_page()
+        for old_page in context.pages:
+            if old_page != page:
+                try:
+                    await old_page.close()
+                except Exception:
+                    pass
+
         print(f"[*] Navigating to {RAFFLES_URL} ...")
         await safe_goto(page, RAFFLES_URL)
         await asyncio.sleep(3)
@@ -254,7 +292,6 @@ async def main():
                     print(f"    [*] Waiting {delay:.2f}s before next raffle...")
                     await asyncio.sleep(delay)
             else:
-                # Short pause if skipped/failed so you don't wait 50+ seconds on a dead raffle
                 if idx < total_to_join:
                     await asyncio.sleep(2.0)
 
